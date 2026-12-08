@@ -13,10 +13,6 @@ jobs:
   build:
     runs-on: ubuntu-24.04
 
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -32,23 +28,43 @@ jobs:
         with:
           gradle-version: '8.13'
 
-      - name: Accept Android licenses
-        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses
-
       - name: Install Android SDK
         run: |
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          sudo apt-get update
+          sudo apt-get install -y android-sdk
+          yes | sdkmanager --licenses || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Extract project
+      - name: Find and extract project
         run: |
-          unzip -q OmniCodeAI-v0.1-source.zip -d source
-          ls -la source/OmniCodeAI
+          ZIP_FILE="$(find . -type f -iname '*.zip' -not -path './.git/*' | head -n 1)"
+
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ERROR: ZIP file not found!"
+            find . -maxdepth 4 -type f
+            exit 1
+          fi
+
+          echo "Found: $ZIP_FILE"
+          mkdir -p source
+          unzip -q "$ZIP_FILE" -d source
+
+          PROJECT_DIR="$(dirname "$(find source -name settings.gradle.kts -print -quit)")"
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: Gradle project not found!"
+            find source -maxdepth 5 -type f
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project: $PROJECT_DIR"
 
       - name: Build APK
-        run: gradle -p source/OmniCodeAI :app:assembleDebug
+        run: gradle -p "$PROJECT_DIR" :app:assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: OmniCodeAI-APK
-          path: source/OmniCodeAI/app/build/outputs/apk/debug/app-debug.apk
+          path: source/**/app/build/outputs/apk/debug/app-debug.apk
