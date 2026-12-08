@@ -30,9 +30,6 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
-        with:
-          accept-android-sdk-licenses: true
-          log-accepted-android-sdk-licenses: false
 
       - name: Accept SDK licenses
         run: yes | sdkmanager --licenses
@@ -41,11 +38,11 @@ jobs:
         run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
 
       - name: Build APK
+        working-directory: ./OmniCodeAI
         run: gradle :app:assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: OmniCodeAI-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
-
+          path: OmniCodeAI/app/build/outputs/apk/debug/app-debug.apk
