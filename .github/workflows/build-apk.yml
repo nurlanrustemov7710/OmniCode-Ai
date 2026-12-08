@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout project
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Setup Java
@@ -29,20 +29,25 @@ jobs:
           gradle-version: '8.13'
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
+        uses: android-actions/setup-android@v3
 
-      - name: Accept SDK licenses
+      - name: Accept licenses
         run: yes | sdkmanager --licenses
 
-      - name: Install Android SDK
+      - name: Install SDK
         run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
 
+      - name: Extract project
+        run: |
+          unzip -q OmniCodeAI-v0.1-source.zip -d source
+          ls -la source
+
       - name: Build APK
-        working-directory: ./OmniCodeAI
-        run: gradle :app:assembleDebug
+        run: gradle -p source :app:assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: OmniCodeAI-APK
-          path: OmniCodeAI/app/build/outputs/apk/debug/app-debug.apk
+          path: source/app/build/outputs/apk/debug/app-debug.apk
+concurrency:
