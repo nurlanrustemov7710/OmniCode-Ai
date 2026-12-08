@@ -29,7 +29,13 @@ jobs:
           gradle-version: '8.13'
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+
+      - name: Accept SDK licenses
+        run: yes | sdkmanager --licenses
 
       - name: Install Android SDK
         run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
@@ -42,3 +48,4 @@ jobs:
         with:
           name: OmniCodeAI-APK
           path: app/build/outputs/apk/debug/app-debug.apk
+
