@@ -1,114 +1,90 @@
+
 name: Build OmniCode AI APK
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
-  pull_request:
-  workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: build-apk-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      # Never assume the folder layout: find the Gradle root (the folder with settings.gradle[.kts]).
-      - name: Detect project root
-        id: root
-        shell: bash
+      - name: Install Java and 7z
         run: |
-          set -euo pipefail
-          mapfile -t FOUND < <(find . \( -path ./.git -o -name build -o -name .gradle -o -name node_modules \) -prune -o \
-            \( -name settings.gradle.kts -o -name settings.gradle \) -type f -print | awk '{ print gsub("/","/"), $0 }' | sort -n | cut -d' ' -f2-)
-          if [ "${#FOUND[@]}" -eq 0 ]; then
-            echo "::error title=Project root not found::No settings.gradle(.kts) exists in this repository. Commit the Android project (the folder containing settings.gradle.kts and app/) to the repo, not only a .zip of it."
-            echo "Repository files:"; find . -path ./.git -prune -o -type f -print | head -50
-            exit 1
-          fi
-          ROOT="$(dirname "${FOUND[0]}")"
-          echo "Using project root: $ROOT (candidates: ${FOUND[*]})"
-          [ -f "$ROOT/app/build.gradle.kts" ] || [ -f "$ROOT/app/build.gradle" ] || { echo "::error title=Missing app module::$ROOT/app/build.gradle(.kts) not found"; exit 1; }
-          [ -f "$ROOT/gradlew" ] || { echo "::error title=Missing Gradle wrapper::$ROOT/gradlew not found. Commit gradlew, gradlew.bat and gradle/wrapper/*."; exit 1; }
-          [ -f "$ROOT/gradle/wrapper/gradle-wrapper.jar" ] || { echo "::error title=Missing wrapper jar::$ROOT/gradle/wrapper/gradle-wrapper.jar not found (check .gitignore does not exclude it)."; exit 1; }
-          chmod +x "$ROOT/gradlew"
-          echo "dir=$ROOT" >> "$GITHUB_OUTPUT"
-
-      - name: Validate Gradle wrapper
-        uses: gradle/actions/wrapper-validation@v4
-
-      - name: Set up JDK 17
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full
+          
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # Installs cmdline-tools, accepts all SDK licenses non-interactively, and sets ANDROID_HOME.
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
-
-      - name: Verify Android SDK
-        shell: bash
-        run: |
-          set -euo pipefail
-          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          [ -n "$SDK" ] || { echo "::error title=Android SDK::ANDROID_HOME is not set"; exit 1; }
-          [ -d "$SDK/platforms/android-36" ] || { echo "::error title=Android SDK::platforms;android-36 is not installed in $SDK"; ls "$SDK/platforms" || true; exit 1; }
-          [ -d "$SDK/build-tools/36.0.0" ] || { echo "::error title=Android SDK::build-tools;36.0.0 is not installed in $SDK"; ls "$SDK/build-tools" || true; exit 1; }
-          echo "sdk.dir=$SDK" > "${{ steps.root.outputs.dir }}/local.properties"
-          echo "Android SDK OK at $SDK"
-
-      - name: Set up Gradle (cache)
+      - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
 
-      - name: Unit tests and debug APK
-        working-directory: ${{ steps.root.outputs.dir }}
-        shell: bash
+      - name: Extract project archive
         run: |
-          set -o pipefail
-          ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug 2>&1 | tee "$RUNNER_TEMP/gradle-build.log"
-
-      - name: Locate APK
-        id: apk
-        shell: bash
-        run: |
-          set -euo pipefail
-          APK="$(find "${{ steps.root.outputs.dir }}/app/build/outputs/apk/debug" -name '*.apk' -print -quit 2>/dev/null || true)"
-          if [ -z "$APK" ]; then
-            echo "::error title=APK missing::Gradle finished but no debug APK exists under app/build/outputs/apk/debug"
-            find "${{ steps.root.outputs.dir }}/app/build/outputs" -type f | head -50 || true
+          mkdir -p source
+          ARCHIVE="$(find . -maxdepth 2 -type f \( -iname '*.7z' -o -iname '*.zip' \) | head -n 1)"
+          if [ -z "$ARCHIVE" ]; then
+            echo "Project archive not found"
             exit 1
           fi
-          cp "$APK" "$RUNNER_TEMP/OmniCodeAI-debug.apk"
-          ls -l "$RUNNER_TEMP/OmniCodeAI-debug.apk"
-          echo "path=$RUNNER_TEMP/OmniCodeAI-debug.apk" >> "$GITHUB_OUTPUT"
+
+          echo "Extracting: $ARCHIVE"
+          case "$ARCHIVE" in
+            *.7z|*.7Z) 7z x "$ARCHIVE" -osource ;;
+            *) unzip -q "$ARCHIVE" -d source ;;
+          esac
+
+          SETTINGS="$(find source -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)"
+          if [ -z "$SETTINGS" ]; then
+            echo "Gradle project not found inside archive"
+            find source -maxdepth 4 -type f | head -100
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$SETTINGS")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project found: $PROJECT_DIR"
+
+      - name: Install Android SDK
+        run: |
+          mkdir -p "$RUNNER_TEMP/android-sdk/cmdline-tools"
+          cd "$RUNNER_TEMP"
+          curl -fLo android-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-12266719_latest.zip
+          unzip -q android-tools.zip
+          mkdir -p "$RUNNER_TEMP/android-sdk/cmdline-tools/latest"
+          mv cmdline-tools/* "$RUNNER_TEMP/android-sdk/cmdline-tools/latest/"
+          echo "ANDROID_HOME=$RUNNER_TEMP/android-sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$RUNNER_TEMP/android-sdk" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/android-sdk/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/android-sdk/platform-tools" >> "$GITHUB_PATH"
+
+      - name: Accept licenses and install packages
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Run tests and build APK
+        run: |
+          cd "$PROJECT_DIR"
+          chmod +x gradlew
+          ./gradlew --no-daemon testDebugUnitTest assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: OmniCodeAI-debug-apk
-          path: ${{ steps.apk.outputs.path }}
+          name: OmniCodeAI-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-          retention-days: 30
-
-      - name: Upload build log and reports (on failure)
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-diagnostics
-          path: |
-            ${{ runner.temp }}/gradle-build.log
-            ${{ steps.root.outputs.dir }}/app/build/reports/
-          if-no-files-found: ignore
-          retention-days: 7
