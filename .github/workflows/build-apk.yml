@@ -1,24 +1,82 @@
-
 name: Build OmniCode AI APK
 
 on:
   push:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FALLBACK_COMPILE_SDK: "36"
+  FALLBACK_GRADLE_VERSION: "8.10.2"
+  SOURCE_ZIP_NAME: "OmniCode_AI_2.0.6_FINAL_GITHUB.zip"
+
 jobs:
   build:
     name: Build debug APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Locate source and Gradle project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 1) Find source ZIP: exact name first, otherwise the only ZIP in the repo.
+          ARCHIVE=""
+          if [ -f "$SOURCE_ZIP_NAME" ]; then
+            ARCHIVE="$SOURCE_ZIP_NAME"
+          else
+            mapfile -t ZIPS < <(find . -maxdepth 2 -type f -iname '*.zip' -not -path './.git/*' | sort)
+            if [ "${#ZIPS[@]}" -eq 1 ]; then
+              ARCHIVE="${ZIPS[0]}"
+              echo "::warning::Expected ZIP '$SOURCE_ZIP_NAME' not found; using '$ARCHIVE'"
+            elif [ "${#ZIPS[@]}" -gt 1 ]; then
+              echo "::error::Multiple ZIP files found and '$SOURCE_ZIP_NAME' is missing: ${ZIPS[*]}"
+              exit 1
+            fi
+          fi
+
+          if [ -n "$ARCHIVE" ]; then
+            SRC_ROOT="$RUNNER_TEMP/omnicode-source"
+            rm -rf "$SRC_ROOT"
+            mkdir -p "$SRC_ROOT"
+            unzip -q "$ARCHIVE" -d "$SRC_ROOT"
+            echo "Extracted: $ARCHIVE"
+          else
+            SRC_ROOT="$GITHUB_WORKSPACE"
+            echo "::warning::No source ZIP found; searching for a Gradle project in the repository itself"
+          fi
+
+          # 2) Find settings.gradle(.kts): shallowest path wins, junk folders ignored.
+          SETTINGS="$(find "$SRC_ROOT" -type f \( -name settings.gradle -o -name settings.gradle.kts \) \
+              -not -path '*/__MACOSX/*' -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/build/*' \
+              | awk '{ print gsub("/","/") " " $0 }' | sort -n | sed -n '1p' | cut -d' ' -f2-)"
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::Could not find settings.gradle(.kts) in the source"
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$SETTINGS")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Found Android project: $PROJECT_DIR"
+
+          # 3) Gradle wrapper check.
+          if [ -f "$PROJECT_DIR/gradlew" ] && [ -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.jar" ]; then
+            chmod +x "$PROJECT_DIR/gradlew"
+            echo "NEEDS_WRAPPER=false" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Gradle wrapper (gradlew / gradle-wrapper.jar) is missing; generating one with Gradle $FALLBACK_GRADLE_VERSION"
+            echo "NEEDS_WRAPPER=true" >> "$GITHUB_ENV"
+          fi
 
       - name: Set up Java 17
         uses: actions/setup-java@v5
@@ -26,57 +84,87 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Set up Gradle (cache + wrapper fallback)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.NEEDS_WRAPPER == 'true' && env.FALLBACK_GRADLE_VERSION || 'wrapper' }}
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: ''
 
-      - name: Install Android SDK packages
-        run: |
-          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
-
-      - name: Extract Android source ZIP
+      - name: Generate Gradle wrapper (only if missing)
+        if: env.NEEDS_WRAPPER == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/omnicode-source"
+          cd "$PROJECT_DIR"
+          gradle wrapper --gradle-version "$FALLBACK_GRADLE_VERSION"
+          chmod +x ./gradlew
 
-          ARCHIVE="./OmniCode_AI_2.0.6_FINAL_GITHUB.zip"
+      - name: Install Android SDK packages and accept licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${ANDROID_HOME:?ANDROID_HOME is not set}"
 
-          if [ ! -f "$ARCHIVE" ]; then
-            echo "::error::Source ZIP not found: $ARCHIVE"
-            echo "Check that the ZIP is uploaded to the repository root."
-            exit 1
+          # Read compileSdk / buildToolsVersion from the project's own Gradle files.
+          COMPILE_SDK="$(grep -rhE 'compileSdk|release\(' \
+              --include=build.gradle --include=build.gradle.kts --exclude-dir=build --exclude-dir=.git \
+              "$PROJECT_DIR" | grep -oE '[0-9]{2}' | sort -n | tail -n1 || true)"
+          BUILD_TOOLS="$(grep -rhE 'buildToolsVersion' \
+              --include=build.gradle --include=build.gradle.kts --exclude-dir=build --exclude-dir=.git \
+              "$PROJECT_DIR" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n1 || true)"
+
+          if [ -z "$COMPILE_SDK" ]; then
+            COMPILE_SDK="$FALLBACK_COMPILE_SDK"
+            echo "::warning::compileSdk not detected in project; using fallback $COMPILE_SDK"
+          fi
+          echo "compileSdk=$COMPILE_SDK buildTools=${BUILD_TOOLS:-<AGP default>}"
+
+          PACKAGES=("platform-tools" "platforms;android-${COMPILE_SDK}")
+          if [ -n "$BUILD_TOOLS" ]; then
+            PACKAGES+=("build-tools;${BUILD_TOOLS}")
           fi
 
-          unzip -q "$ARCHIVE" -d "$RUNNER_TEMP/omnicode-source"
+          # '< <(yes)' avoids the SIGPIPE/exit 141 failure that 'yes | sdkmanager' causes under pipefail.
+          sdkmanager --sdk_root="$ANDROID_HOME" --licenses < <(yes) > /dev/null
+          sdkmanager --sdk_root="$ANDROID_HOME" "${PACKAGES[@]}" < <(yes) > /dev/null
 
-          SETTINGS="$(find "$RUNNER_TEMP/omnicode-source" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)"
-
-          if [ -z "$SETTINGS" ]; then
-            echo "::error::settings.gradle was not found in the ZIP."
+          if [ -z "$(ls -A "$ANDROID_HOME/licenses" 2>/dev/null)" ]; then
+            echo "::error::Android SDK licenses were not accepted"
             exit 1
           fi
+          sdkmanager --sdk_root="$ANDROID_HOME" --list_installed
 
-          PROJECT_DIR="$(dirname "$SETTINGS")"
-
-          if [ ! -f "$PROJECT_DIR/gradlew" ]; then
-            echo "::error::gradlew was not found."
-            exit 1
-          fi
-
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project found: $PROJECT_DIR"
+          echo "sdk.dir=$ANDROID_HOME" > "$PROJECT_DIR/local.properties"
 
       - name: Build debug APK
+        shell: bash
+        env:
+          GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx4g
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
-          chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace assembleDebug
+          ./gradlew --version
+          ./gradlew --no-daemon --stacktrace --console=plain assembleDebug
+
+      - name: Verify APK exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t APKS < <(find "$PROJECT_DIR" -type f -path '*/build/outputs/apk/debug/*.apk')
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "::error::Build finished but no debug APK was produced"
+            exit 1
+          fi
+          printf 'APK: %s\n' "${APKS[@]}"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: OmniCodeAI-debug-APK
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          path: ${{ env.PROJECT_DIR }}/**/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
