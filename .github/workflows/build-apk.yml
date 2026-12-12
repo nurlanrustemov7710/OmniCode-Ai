@@ -131,10 +131,10 @@ jobs:
           # '< <(yes 2>/dev/null)' avoids the SIGPIPE/exit 141 failure of 'yes | sdkmanager' under pipefail.
           sdkmanager --sdk_root="$ANDROID_HOME" --licenses < <(yes 2>/dev/null) > /dev/null
 
-          # Resolve the real package id (newer platforms can be named e.g. android-36.1 / android-37.0).
+          # Resolve the real package id (newer platforms can be named e.g. android-37.0); lowest matching minor is used, as AGP expects it for compileSdk N.
           sdkmanager --sdk_root="$ANDROID_HOME" --list 2>/dev/null > "$RUNNER_TEMP/sdk-list.txt" || true
           PLATFORM_PKG="$(grep -oE "platforms;android-${COMPILE_SDK}(\.[0-9]+)?[[:space:]]" "$RUNNER_TEMP/sdk-list.txt" \
-              | tr -d '[:space:]' | sort -uV | tail -n1 || true)"
+              | sed 's/[[:space:]]//g' | sort -uV | sed -n '1p' || true)"
 
           PACKAGES=("platform-tools")
           if [ -n "$PLATFORM_PKG" ]; then
