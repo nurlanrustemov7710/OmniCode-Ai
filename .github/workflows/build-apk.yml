@@ -128,14 +128,25 @@ jobs:
           fi
           echo "compileSdk=$COMPILE_SDK buildTools=${BUILD_TOOLS:-<AGP default>}"
 
-          PACKAGES=("platform-tools" "platforms;android-${COMPILE_SDK}")
+          # '< <(yes 2>/dev/null)' avoids the SIGPIPE/exit 141 failure of 'yes | sdkmanager' under pipefail.
+          sdkmanager --sdk_root="$ANDROID_HOME" --licenses < <(yes 2>/dev/null) > /dev/null
+
+          # Resolve the real package id (newer platforms can be named e.g. android-36.1 / android-37.0).
+          sdkmanager --sdk_root="$ANDROID_HOME" --list 2>/dev/null > "$RUNNER_TEMP/sdk-list.txt" || true
+          PLATFORM_PKG="$(grep -oE "platforms;android-${COMPILE_SDK}(\.[0-9]+)?[[:space:]]" "$RUNNER_TEMP/sdk-list.txt" \
+              | tr -d '[:space:]' | sort -uV | tail -n1 || true)"
+
+          PACKAGES=("platform-tools")
+          if [ -n "$PLATFORM_PKG" ]; then
+            PACKAGES+=("$PLATFORM_PKG")
+          else
+            echo "::warning::No SDK platform package for API ${COMPILE_SDK} is listed by sdkmanager (preview or unknown name); Gradle/AGP will try to download it itself"
+          fi
           if [ -n "$BUILD_TOOLS" ]; then
             PACKAGES+=("build-tools;${BUILD_TOOLS}")
           fi
-
-          # '< <(yes)' avoids the SIGPIPE/exit 141 failure that 'yes | sdkmanager' causes under pipefail.
-          sdkmanager --sdk_root="$ANDROID_HOME" --licenses < <(yes) > /dev/null
-          sdkmanager --sdk_root="$ANDROID_HOME" "${PACKAGES[@]}" < <(yes) > /dev/null
+          echo "Installing: ${PACKAGES[*]}"
+          sdkmanager --sdk_root="$ANDROID_HOME" "${PACKAGES[@]}" < <(yes 2>/dev/null) > /dev/null
 
           if [ -z "$(ls -A "$ANDROID_HOME/licenses" 2>/dev/null)" ]; then
             echo "::error::Android SDK licenses were not accepted"
