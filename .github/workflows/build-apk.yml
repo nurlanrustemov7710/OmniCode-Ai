@@ -1,134 +1,101 @@
+
 name: Build OmniCode AI APK
 
 on:
-workflow_dispatch:
-inputs:
-project_archive:
-description: 'Project ZIP filename'
-required: true
-type: string
-default: 'OmniCode_AI_2.0.6_REBUILT_FROM_2.0.5_NO_YML.zip'
+  workflow_dispatch:
+    inputs:
+      project_archive:
+        description: 'Project ZIP filename'
+        required: true
+        type: string
+        default: 'OmniCode_AI_2.0.6_REBUILT_FROM_2.0.5_NO_YML.zip'
 
 permissions:
-contents: read
+  contents: read
 
 jobs:
-build:
-runs-on: ubuntu-24.04
+  build:
+    runs-on: ubuntu-24.04
 
-steps:
-  - name: Checkout repository
-    uses: actions/checkout@v4
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-  - name: Install 7z
-    run: |
-      sudo apt-get update
-      sudo apt-get install -y p7zip-full
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
 
-  - name: Setup Java 17
-    uses: actions/setup-java@v4
-    with:
-      distribution: temurin
-      java-version: '17'
+      - name: Extract and verify project ZIP
+        id: project
+        shell: bash
+        env:
+          PROJECT_ARCHIVE: ${{ inputs.project_archive }}
+        run: |
+          set -euo pipefail
 
-  - name: Setup Gradle
-    uses: gradle/actions/setup-gradle@v4
-    with:
-      gradle-version: '8.13'
+          ARCHIVE="$PROJECT_ARCHIVE"
 
-  - name: Extract and verify project ZIP
-    id: project
-    shell: bash
-    env:
-      PROJECT_ARCHIVE: ${{ inputs.project_archive }}
-    run: |
-      set -euo pipefail
+          if [[ ! -f "$ARCHIVE" ]]; then
+            echo "ERROR: ZIP not found: $ARCHIVE"
+            find . -maxdepth 3 -type f -iname '*.zip'
+            exit 1
+          fi
 
-      ARCHIVE="$PROJECT_ARCHIVE"
+          echo "Selected archive: $ARCHIVE"
+          sha256sum "$ARCHIVE"
 
-      if [[ ! -f "$ARCHIVE" ]]; then
-        echo "ERROR: ZIP not found: $ARCHIVE"
-        find . -maxdepth 3 -type f -iname '*.zip'
-        exit 1
-      fi
+          rm -rf source
+          mkdir -p source
+          unzip -q "$ARCHIVE" -d source
 
-      echo "Selected archive: $ARCHIVE"
-      sha256sum "$ARCHIVE"
+          mapfile -t SETTINGS_FILES < <(
+            find source -type f \
+              \( -name settings.gradle -o -name settings.gradle.kts \) \
+              -not -path '*/.gradle/*' | sort
+          )
 
-      rm -rf source
-      mkdir -p source
-      unzip -q "$ARCHIVE" -d source
+          if [[ ${#SETTINGS_FILES[@]} -ne 1 ]]; then
+            echo "ERROR: Expected exactly one Gradle settings file."
+            printf '%s\n' "${SETTINGS_FILES[@]}"
+            exit 1
+          fi
 
-      mapfile -t SETTINGS_FILES < <(
-        find source -type f \
-          \( -name settings.gradle -o -name settings.gradle.kts \) \
-          -not -path '*/.gradle/*' | sort
-      )
+          PROJECT_DIR="$(dirname "${SETTINGS_FILES[0]}")"
 
-      if [[ ${#SETTINGS_FILES[@]} -ne 1 ]]; then
-        echo "ERROR: Expected one Gradle settings file."
-        printf '%s\n' "${SETTINGS_FILES[@]}"
-        exit 1
-      fi
+          if [[ ! -f "$PROJECT_DIR/gradlew" || ! -f "$PROJECT_DIR/app/build.gradle.kts" ]]; then
+            echo "ERROR: Android project files are missing."
+            exit 1
+          fi
 
-      PROJECT_DIR="$(dirname "${SETTINGS_FILES[0]}")"
+          APP_GRADLE="$PROJECT_DIR/app/build.gradle.kts"
 
-      if [[ ! -f "$PROJECT_DIR/gradlew" || ! -f "$PROJECT_DIR/app/build.gradle.kts" ]]; then
-        echo "ERROR: Android project files are missing."
-        exit 1
-      fi
+          VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$APP_GRADLE" | head -1)"
+          VERSION_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$APP_GRADLE" | head -1)"
 
-      APP_GRADLE="$PROJECT_DIR/app/build.gradle.kts"
+          echo "Detected version: $VERSION_NAME"
+          echo "Detected versionCode: $VERSION_CODE"
 
-      VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$APP_GRADLE" | head -1)"
-      VERSION_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$APP_GRADLE" | head -1)"
+          if [[ "$VERSION_NAME" != "2.0.6" || "$VERSION_CODE" != "26" ]]; then
+            echo "ERROR: Expected version 2.0.6, versionCode 26."
+            exit 1
+          fi
 
-      echo "Detected version: $VERSION_NAME"
-      echo "Detected versionCode: $VERSION_CODE"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
 
-      if [[ "$VERSION_NAME" != "2.0.6" || "$VERSION_CODE" != "26" ]]; then
-        echo "ERROR: Expected version 2.0.6, versionCode 26."
-        exit 1
-      fi
+      - name: Build APK
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug
 
-      echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-      echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
-      echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
-
-  - name: Install Android SDK
-    run: |
-      set -euo pipefail
-      mkdir -p "$RUNNER_TEMP/android-sdk/cmdline-tools"
-      cd "$RUNNER_TEMP"
-
-      curl -fL --retry 3 \
-        -o android-tools.zip \
-        https://dl.google.com/android/repository/commandlinetools-linux-12266719_latest.zip
-
-      unzip -q android-tools.zip
-      mkdir -p "$RUNNER_TEMP/android-sdk/cmdline-tools/latest"
-      mv cmdline-tools/* "$RUNNER_TEMP/android-sdk/cmdline-tools/latest/"
-
-      echo "ANDROID_HOME=$RUNNER_TEMP/android-sdk" >> "$GITHUB_ENV"
-      echo "ANDROID_SDK_ROOT=$RUNNER_TEMP/android-sdk" >> "$GITHUB_ENV"
-      echo "$RUNNER_TEMP/android-sdk/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-      echo "$RUNNER_TEMP/android-sdk/platform-tools" >> "$GITHUB_PATH"
-
-  - name: Accept licenses and install Android packages
-    run: |
-      yes | sdkmanager --licenses || true
-      sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
-
-  - name: Build APK
-    run: |
-      set -euo pipefail
-      cd "$PROJECT_DIR"
-      chmod +x gradlew
-      ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug
-
-  - name: Upload APK
-    uses: actions/upload-artifact@v4
-    with:
-      name: OmniCodeAI-${{ steps.project.outputs.version_name }}-APK
-      path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
-      if-no-files-found: error
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: OmniCodeAI-${{ steps.project.outputs.version_name }}-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
