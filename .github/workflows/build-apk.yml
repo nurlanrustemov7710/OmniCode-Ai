@@ -3,6 +3,11 @@ name: Build OmniCode AI APK
 on:
   push:
   workflow_dispatch:
+    inputs:
+      source_zip:
+        description: "Source ZIP file name in the repository root"
+        required: false
+        default: "OmniCode_AI_2.0.5_GitHub_READY.zip"
 
 permissions:
   contents: read
@@ -14,7 +19,7 @@ concurrency:
 env:
   FALLBACK_COMPILE_SDK: "36"
   FALLBACK_GRADLE_VERSION: "8.10.2"
-  SOURCE_ZIP_NAME: "OmniCode_AI_2.0.6_FINAL_GITHUB.zip"
+  SOURCE_ZIP_NAME: ${{ inputs.source_zip || 'OmniCode_AI_2.0.5_GitHub_READY.zip' }}
 
 jobs:
   build:
