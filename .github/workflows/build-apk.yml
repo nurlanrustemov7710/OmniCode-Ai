@@ -1,0 +1,128 @@
+name: Build OmniCode AI APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_archive:
+        description: 'Project ZIP filename or repo-relative path'
+        required: true
+        type: string
+        default: 'OmniCode_AI_2.0.5_FINAL_GITHUB.zip'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Java and 7z
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y p7zip-full
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.13
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Extract the exact project archive and verify its version
+        id: project
+        shell: bash
+        env:
+          PROJECT_ARCHIVE: ${{ inputs.project_archive || 'OmniCode_AI_2.0.5_FINAL_GITHUB.zip' }}
+        run: |
+          set -euo pipefail
+
+          ARCHIVE="$PROJECT_ARCHIVE"
+          if [[ ! -f "$ARCHIVE" ]]; then
+            echo "ERROR: Project archive not found: $ARCHIVE"
+            echo "Archive files currently present in the repository:"
+            find . -maxdepth 3 -type f \( -iname '*.zip' -o -iname '*.7z' \) -print | sort || true
+            exit 1
+          fi
+
+          echo "Selected archive: $ARCHIVE"
+          sha256sum "$ARCHIVE"
+
+          rm -rf source
+          mkdir -p source
+          case "$ARCHIVE" in
+            *.7z|*.7Z) 7z x "$ARCHIVE" -osource -y >/dev/null ;;
+            *.zip|*.ZIP) unzip -q "$ARCHIVE" -d source ;;
+            *) echo "ERROR: Archive must be a .zip or .7z file"; exit 1 ;;
+          esac
+
+          mapfile -t SETTINGS_FILES < <(find source -type f \( -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/.gradle/*' | sort)
+          if [[ ${#SETTINGS_FILES[@]} -ne 1 ]]; then
+            echo "ERROR: Expected exactly one Gradle settings file; found ${#SETTINGS_FILES[@]}"
+            printf '%s\n' "${SETTINGS_FILES[@]}"
+            find source -maxdepth 4 -type f | head -100
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "${SETTINGS_FILES[0]}")"
+          if [[ ! -f "$PROJECT_DIR/gradlew" || ! -f "$PROJECT_DIR/app/build.gradle.kts" ]]; then
+            echo "ERROR: Archive does not contain a complete Android Gradle project at $PROJECT_DIR"
+            exit 1
+          fi
+
+          APP_GRADLE="$PROJECT_DIR/app/build.gradle.kts"
+          VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$APP_GRADLE" | head -1)"
+          VERSION_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' "$APP_GRADLE" | head -1)"
+
+          echo "Extracted project directory: $PROJECT_DIR"
+          echo "Detected app version: $VERSION_NAME (versionCode $VERSION_CODE)"
+
+          # Stop before downloading/building if an older ZIP was selected.
+          if [[ "$VERSION_NAME" != "2.0.5" || "$VERSION_CODE" != "24" ]]; then
+            echo "ERROR: Wrong/old source archive selected. Expected OmniCode AI 2.0.5, versionCode 24."
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Install Android SDK
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/android-sdk/cmdline-tools"
+          cd "$RUNNER_TEMP"
+          curl -fL --retry 3 --retry-delay 2 -o android-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-12266719_latest.zip
+          unzip -q android-tools.zip
+          mkdir -p "$RUNNER_TEMP/android-sdk/cmdline-tools/latest"
+          mv cmdline-tools/* "$RUNNER_TEMP/android-sdk/cmdline-tools/latest/"
+          echo "ANDROID_HOME=$RUNNER_TEMP/android-sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$RUNNER_TEMP/android-sdk" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/android-sdk/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/android-sdk/platform-tools" >> "$GITHUB_PATH"
+
+      - name: Accept licenses and install Android packages
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Run tests and build APK
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest :app:assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: OmniCodeAI-${{ steps.project.outputs.version_name }}-code${{ steps.project.outputs.version_code }}-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
